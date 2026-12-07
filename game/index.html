@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DEEPFIELD SURVEY — chart the Vesskar Reach</title>
+<style>
+  html, body { margin:0; padding:0; background:#04060e; height:100%; overflow:hidden;
+    font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif; color:#dfe9ff; }
+  #wrap { position:relative; width:1280px; height:800px; margin:0 auto; }
+  canvas { display:block; background:#04060e; }
+  #hint { position:absolute; left:0; right:0; bottom:6px; text-align:center;
+    font-size:13px; color:#7f93c4; letter-spacing:.08em; pointer-events:none; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="cv" width="1280" height="800"></canvas>
+  <div id="hint">WASD / ARROWS thrust &nbsp;·&nbsp; CLICK set a course &nbsp;·&nbsp; E scan a world &nbsp;·&nbsp; M mute</div>
+</div>
+<script>
+'use strict';
+/* DEEPFIELD SURVEY — an original space exploration game.
+   You are the lone survey ship Kestrel-9, sent to chart the nine
+   worlds of the Vesskar Reach before your fuel runs dry. Fly to a
+   world, hold inside its scan ring and survey it: every world hides
+   a finding for the log — data, fuel, or stranger things. Chart all
+   nine to win; drift empty and the Reach keeps its secrets. */
+const W = 1280, H = 800;
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot') || '';
+let seed = Number(params.get('seed') || '7') >>> 0;
+function rnd() { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }
+function rr(a, b) { return a + rnd() * (b - a); }
+
+/* ---------- world data (all original) ---------- */
+const WORLDS = [
+  { name:'Vesskar',   type:'Ocean world',   col:'#3f9be0', col2:'#0d3f6e', ring:false,
+    find:'A warm ocean under unbroken cloud. Something the size of a city moved beneath the swell — then thought better of it.', data:14, fuel:0 },
+  { name:'Ondine Prime', type:'Tidal flats', col:'#7fd4c9', col2:'#14524c', ring:false,
+    find:'Tides a kilometre high, twice a day. The mudflats are paved with shells that chime in the wind like a struck bell.', data:11, fuel:0 },
+  { name:'Kharum',    type:'Desert world',  col:'#e0a44f', col2:'#6e3d0d', ring:false,
+    find:'Glass dunes, fused by an ancient impact. Buried in the glass: a fuel cache, sealed and still pressurised. Salvaged.', data:8, fuel:22 },
+  { name:'Tessel',    type:'Ringed giant',  col:'#b48ce0', col2:'#3d1a63', ring:true,
+    find:'Rings of braided ice around a sleeping giant. Ice harvesters of some older survey left carved markers on the largest shard.', data:16, fuel:0 },
+  { name:'Yara Minor', type:'Jungle world', col:'#5fc95e', col2:'#144d1a', ring:false,
+    find:'A canopy that photographs its own weather. Bioluminescent spores spell slow patterns no one has yet decoded.', data:15, fuel:0 },
+  { name:'Bront Hollow', type:'Hollow asteroid', col:'#a8a8b8', col2:'#3a3a48', ring:false,
+    find:'Not a world at all — a hollow rock, spun long ago. Inside: still air, old handholds, and a garden gone patiently wild.', data:18, fuel:0 },
+  { name:'Sable Deep', type:'Volcanic world', col:'#e05a3f', col2:'#5e130a', ring:false,
+    find:'Lava lakes bright enough to read by from orbit. Geothermal vents rich in volatiles — the tanks drink deep.', data:9, fuel:18 },
+  { name:'Ivern',     type:'Ice world',    col:'#cfe8ff', col2:'#4a6f96', ring:false,
+    find:'A frozen sea over a darker one. The sonar hears singing through the ice, in four-part harmony, always at dawn.', data:17, fuel:0 },
+  { name:'The Lantern', type:'Crystal world', col:'#f2e38a', col2:'#7a6414', ring:false,
+    find:'A world of crystal spires that gather starlight and give it back as warmth. The log cannot explain it. The log has tried.', data:20, fuel:0 },
+];
+const POS = [
+  [205, 190], [470, 120], [760, 175], [1085, 305], [300, 430],
+  [585, 350], [880, 420], [150, 640], [1010, 640],
+];
+
+/* ---------- state ---------- */
+let stars = [];
+for (let i = 0; i < 260; i++) stars.push({ x: rr(0, W), y: rr(0, H), r: rr(0.5, 1.9), tw: rr(0, 6.28) });
+let nebulae = [];
+for (let i = 0; i < 7; i++) nebulae.push({ x: rr(0, W), y: rr(0, H), r: rr(140, 330),
+  hue: [222, 262, 288, 198][Math.floor(rr(0, 4))] });
+
+let ship, planets, log, mode, msg, msgT, muted = false, tGlobal = 0;
+function reset() {
+  ship = { x: 640, y: 700, vx: 0, vy: 0, ang: -Math.PI / 2, fuel: 100, data: 0, target: null };
+  planets = WORLDS.map((w, i) => ({ ...w, x: POS[i][0], y: POS[i][1],
+    rad: w.ring ? 44 : 30 + (i % 3) * 5, scanned: false, scanT: 0, phase: rr(0, 6.28) }));
+  log = ['Stardate 4419.2 — Entered the Vesskar Reach. Nine worlds to chart.'];
+  mode = 'title'; msg = ''; msgT = 0;
+}
+reset();
+
+/* ---------- audio (tiny WebAudio bleeps) ---------- */
+let AC = null;
+function beep(f0, f1, dur, type, vol) {
+  if (muted) return;
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(f0, AC.currentTime);
+    o.frequency.exponentialRampToValueAtTime(Math.max(f1, 1), AC.currentTime + dur);
+    g.gain.setValueAtTime(vol || 0.08, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime + dur);
+    o.connect(g).connect(AC.destination); o.start(); o.stop(AC.currentTime + dur);
+  } catch (e) { /* no audio, no problem */ }
+}
+
+/* ---------- input ---------- */
+const keys = {};
+addEventListener('keydown', (e) => {
+  keys[e.key.toLowerCase()] = true;
+  if (e.key === 'm' || e.key === 'M') muted = !muted;
+  if (mode === 'title' && (e.key === 'Enter' || e.key === ' ')) startRun();
+  else if ((mode === 'won' || mode === 'lost') && e.key === 'Enter') { reset(); startRun(); }
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+});
+addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
+cv.addEventListener('click', (e) => {
+  const r = cv.getBoundingClientRect();
+  const x = (e.clientX - r.left) * (W / r.width), y = (e.clientY - r.top) * (H / r.height);
+  if (mode === 'title') { startRun(); return; }
+  if (mode === 'won' || mode === 'lost') { reset(); startRun(); return; }
+  ship.target = { x, y };
+  beep(660, 880, 0.07, 'sine', 0.04);
+});
+function startRun() { mode = 'play'; beep(392, 784, 0.18, 'triangle', 0.07); }
+
+/* ---------- simulation ---------- */
+let scanHeld = null;
+function step(dt) {
+  tGlobal += dt;
+  if (mode !== 'play') return;
+  let ax = 0, ay = 0;
+  if (keys['arrowup'] || keys['w']) ay -= 1;
+  if (keys['arrowdown'] || keys['s']) ay += 1;
+  if (keys['arrowleft'] || keys['a']) ax -= 1;
+  if (keys['arrowright'] || keys['d']) ax += 1;
+  if (ax || ay) { ship.target = null; }
+  if (ship.target) {
+    const dx = ship.target.x - ship.x, dy = ship.target.y - ship.y, d = Math.hypot(dx, dy);
+    if (d < 12) ship.target = null; else { ax = dx / d; ay = dy / d; }
+  }
+  const thrust = (ax || ay) && ship.fuel > 0;
+  if (thrust) {
+    const n = Math.hypot(ax, ay) || 1;
+    ship.vx += (ax / n) * 150 * dt; ship.vy += (ay / n) * 150 * dt;
+    ship.fuel = Math.max(0, ship.fuel - 3.4 * dt);
+    ship.ang = Math.atan2(ship.vy, ship.vx);
+  }
+  ship.vx *= Math.pow(0.35, dt); ship.vy *= Math.pow(0.35, dt);
+  ship.x = Math.min(W - 16, Math.max(16, ship.x + ship.vx * dt));
+  ship.y = Math.min(H - 16, Math.max(16, ship.y + ship.vy * dt));
+  if (msgT > 0) msgT -= dt;
+
+  scanHeld = null;
+  for (const p of planets) {
+    if (p.scanned) continue;
+    const d = Math.hypot(p.x - ship.x, p.y - ship.y);
+    if (d < p.rad + 64) {
+      scanHeld = p;
+      if (keys['e']) {
+        p.scanT += dt;
+        if (p.scanT > 1.4) {
+          p.scanned = true; p.scanT = 0;
+          ship.data += p.data; ship.fuel = Math.min(120, ship.fuel + p.fuel);
+          log.unshift('Stardate ' + (4419.2 + log.length * 0.7).toFixed(1) + ' — ' + p.name + ': ' + p.find);
+          msg = p.name + ' charted  ·  +' + p.data + ' DATA' + (p.fuel ? '  ·  +' + p.fuel + ' FUEL salvaged' : '');
+          msgT = 3.4; beep(523, 1047, 0.22, 'sine', 0.09); setTimeout(() => beep(659, 1319, 0.25, 'sine', 0.07), 90);
+          if (planets.every((q) => q.scanned)) { mode = 'won'; beep(784, 1568, 0.5, 'triangle', 0.09); }
+        }
+      } else p.scanT = Math.max(0, p.scanT - dt * 2);
+    } else p.scanT = Math.max(0, p.scanT - dt * 2);
+  }
+  if (ship.fuel <= 0 && !planets.every((q) => q.scanned)) {
+    const drifting = Math.hypot(ship.vx, ship.vy) < 4;
+    if (drifting && !scanHeld) { mode = 'lost'; }
+  }
+}
+
+/* ---------- drawing ---------- */
+function drawPlanet(p) {
+  const g = ctx.createRadialGradient(p.x - p.rad * 0.35, p.y - p.rad * 0.4, p.rad * 0.15, p.x, p.y, p.rad);
+  g.addColorStop(0, p.col); g.addColorStop(1, p.col2);
+  ctx.beginPath(); ctx.arc(p.x, p.y, p.rad, 0, 6.29); ctx.fillStyle = g; ctx.fill();
+  ctx.save();
+  ctx.beginPath(); ctx.arc(p.x, p.y, p.rad, 0, 6.29); ctx.clip();
+  ctx.globalAlpha = 0.16; ctx.fillStyle = '#000';
+  for (let i = 0; i < 3; i++) {
+    ctx.beginPath();
+    ctx.ellipse(p.x + Math.sin(p.phase + i * 2.1) * p.rad * 0.4, p.y - p.rad * 0.4 + i * p.rad * 0.42,
+      p.rad * 0.55, p.rad * 0.13, 0.3, 0, 6.29); ctx.fill();
+  }
+  ctx.restore();
+  if (p.ring) {
+    ctx.beginPath(); ctx.ellipse(p.x, p.y, p.rad * 1.65, p.rad * 0.42, -0.32, 0, 6.29);
+    ctx.strokeStyle = 'rgba(220,200,255,.55)'; ctx.lineWidth = 5; ctx.stroke();
+    ctx.beginPath(); ctx.ellipse(p.x, p.y, p.rad * 1.95, p.rad * 0.52, -0.32, 0, 6.29);
+    ctx.strokeStyle = 'rgba(220,200,255,.25)'; ctx.lineWidth = 2.5; ctx.stroke();
+  }
+  if (p.scanned) {
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.rad + 7, 0, 6.29);
+    ctx.strokeStyle = 'rgba(110,255,170,.8)'; ctx.lineWidth = 2; ctx.stroke();
+  } else if (scanHeld === p) {
+    const pr = (tGlobal * 0.7) % 1;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.rad + 10 + pr * 46, 0, 6.29);
+    ctx.strokeStyle = 'rgba(120,220,255,' + (0.75 * (1 - pr)) + ')'; ctx.lineWidth = 2.5; ctx.stroke();
+    if (p.scanT > 0) {
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.rad + 16, -Math.PI / 2, -Math.PI / 2 + (p.scanT / 1.4) * 6.29);
+      ctx.strokeStyle = '#7ce7ff'; ctx.lineWidth = 4; ctx.stroke();
+    }
+  }
+  ctx.fillStyle = p.scanned ? '#9dffc4' : '#eaf2ff';
+  ctx.font = '600 15px "Segoe UI", Arial'; ctx.textAlign = 'center';
+  ctx.fillText(p.name, p.x, p.y + p.rad + 22);
+  ctx.font = '11px "Segoe UI", Arial'; ctx.fillStyle = 'rgba(190,205,240,.75)';
+  ctx.fillText(p.scanned ? p.type + ' — charted' : p.type, p.x, p.y + p.rad + 38);
+}
+function drawShip() {
+  ctx.save(); ctx.translate(ship.x, ship.y); ctx.rotate(ship.ang);
+  const thrusting = (keys['arrowup'] || keys['w'] || keys['arrowdown'] || keys['s'] ||
+    keys['arrowleft'] || keys['a'] || keys['arrowright'] || keys['d'] || ship.target) && mode === 'play';
+  if (thrusting && ship.fuel > 0) {
+    const fl = 12 + Math.sin(tGlobal * 31) * 4;
+    const fg = ctx.createLinearGradient(-10, 0, -10 - fl, 0);
+    fg.addColorStop(0, 'rgba(255,190,90,.95)'); fg.addColorStop(1, 'rgba(255,90,40,0)');
+    ctx.beginPath(); ctx.moveTo(-9, -4); ctx.lineTo(-10 - fl, 0); ctx.lineTo(-9, 4); ctx.closePath();
+    ctx.fillStyle = fg; ctx.fill();
+  }
+  ctx.beginPath(); ctx.moveTo(15, 0); ctx.lineTo(-9, -9); ctx.lineTo(-5, 0); ctx.lineTo(-9, 9); ctx.closePath();
+  const sg = ctx.createLinearGradient(0, -9, 0, 9);
+  sg.addColorStop(0, '#f4f8ff'); sg.addColorStop(0.5, '#9fb6dd'); sg.addColorStop(1, '#5d76a6');
+  ctx.fillStyle = sg; ctx.fill(); ctx.strokeStyle = '#22355c'; ctx.lineWidth = 1.2; ctx.stroke();
+  ctx.beginPath(); ctx.arc(4, 0, 3.2, 0, 6.29); ctx.fillStyle = '#ffd76a'; ctx.fill();
+  ctx.restore();
+  if (ship.target && mode === 'play') {
+    ctx.beginPath(); ctx.arc(ship.target.x, ship.target.y, 9 + Math.sin(tGlobal * 5) * 2, 0, 6.29);
+    ctx.strokeStyle = 'rgba(255,215,106,.9)'; ctx.lineWidth = 2; ctx.stroke();
+    ctx.setLineDash([4, 7]); ctx.beginPath();
+    ctx.moveTo(ship.x, ship.y); ctx.lineTo(ship.target.x, ship.target.y);
+    ctx.strokeStyle = 'rgba(255,215,106,.35)'; ctx.stroke(); ctx.setLineDash([]);
+  }
+}
+function panel(x, y, w, h, alpha) {
+  ctx.fillStyle = 'rgba(8,14,30,' + alpha + ')'; ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = 'rgba(110,150,230,.45)'; ctx.lineWidth = 1; ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+}
+function drawHUD() {
+  panel(14, 12, 330, 86, 0.72);
+  ctx.textAlign = 'left'; ctx.fillStyle = '#eaf2ff';
+  ctx.font = '700 17px "Segoe UI", Arial';
+  ctx.fillText('KESTREL-9 · SURVEY OF THE VESSKAR REACH', 28, 38);
+  ctx.font = '14px "Segoe UI", Arial';
+  ctx.fillStyle = ship.fuel < 25 ? '#ff9d7a' : '#bcd2ff';
+  ctx.fillText('FUEL  ' + Math.round(ship.fuel) + ' / 120', 28, 64);
+  ctx.fillStyle = '#ffe9a8';
+  ctx.fillText('DATA  ' + ship.data, 168, 64);
+  ctx.fillStyle = '#9dffc4';
+  const done = planets.filter((p) => p.scanned).length;
+  ctx.fillText('CHARTED  ' + done + ' / ' + planets.length, 28, 86);
+  ctx.fillStyle = '#7f93c4'; ctx.font = '12px "Segoe UI", Arial';
+  ctx.fillText(scanHeld ? 'In scan range of ' + scanHeld.name + ' — hold E to survey' : 'Fly to a world and hold E inside its glow', 150, 86);
+
+  panel(906, 12, 360, 218, 0.66);
+  ctx.fillStyle = '#ffd76a'; ctx.font = '700 14px "Segoe UI", Arial'; ctx.textAlign = 'left';
+  ctx.fillText('DISCOVERY LOG', 920, 36);
+  ctx.font = '12px "Segoe UI", Arial'; ctx.fillStyle = '#c9d8f8';
+  let y = 58;
+  for (const entry of log.slice(0, 4)) {
+    const words = entry.split(' '); let line = '';
+    for (const wd of words) {
+      if ((line + ' ' + wd).length > 46) { ctx.fillText(line, 920, y); y += 15; line = wd; if (y > 218) break; }
+      else line = line ? line + ' ' + wd : wd;
+    }
+    if (y <= 218 && line) { ctx.fillText(line, 920, y); y += 21; }
+    if (y > 218) break;
+  }
+  if (msgT > 0) {
+    ctx.textAlign = 'center'; ctx.font = '700 19px "Segoe UI", Arial'; ctx.fillStyle = '#aef3c1';
+    ctx.fillText(msg, W / 2, H - 44);
+  }
+}
+function drawBG() {
+  const bg = ctx.createRadialGradient(W / 2, H / 2, 120, W / 2, H / 2, 780);
+  bg.addColorStop(0, '#0a1130'); bg.addColorStop(1, '#03040a');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+  for (const n of nebulae) {
+    const g = ctx.createRadialGradient(n.x, n.y, 10, n.x, n.y, n.r);
+    g.addColorStop(0, 'hsla(' + n.hue + ',80%,55%,.13)'); g.addColorStop(1, 'hsla(' + n.hue + ',80%,55%,0)');
+    ctx.fillStyle = g; ctx.fillRect(n.x - n.r, n.y - n.r, n.r * 2, n.r * 2);
+  }
+  for (const s of stars) {
+    ctx.globalAlpha = 0.45 + 0.4 * Math.sin(tGlobal * 1.7 + s.tw);
+    ctx.fillStyle = '#dfe9ff'; ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.29); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+function drawTitle() {
+  ctx.fillStyle = 'rgba(3,5,12,.45)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffd76a'; ctx.font = '700 64px "Segoe UI", Arial';
+  ctx.fillText('DEEPFIELD SURVEY', W / 2, 268);
+  ctx.fillStyle = '#bcd2ff'; ctx.font = '20px "Segoe UI", Arial';
+  ctx.fillText('Chart the nine worlds of the Vesskar Reach — before the tanks run dry.', W / 2, 312);
+  ctx.font = '16px "Segoe UI", Arial'; ctx.fillStyle = '#dfe9ff';
+  ctx.fillText('Fly with WASD or the arrow keys, or click to lay in a course.', W / 2, 372);
+  ctx.fillText('Hold E inside a world\u2019s glow to survey it. Some worlds hide fuel; every world hides a story.', W / 2, 400);
+  ctx.fillStyle = '#9dffc4'; ctx.font = '700 19px "Segoe UI", Arial';
+  ctx.fillText('CLICK OR PRESS ENTER TO LAUNCH', W / 2, 452);
+}
+function drawEnd(won) {
+  ctx.fillStyle = 'rgba(3,5,12,.62)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = won ? '#9dffc4' : '#ff9d7a'; ctx.font = '700 46px "Segoe UI", Arial';
+  ctx.fillText(won ? 'THE REACH IS CHARTED' : 'ADRIFT IN THE DEEPFIELD', W / 2, 250);
+  ctx.fillStyle = '#dfe9ff'; ctx.font = '19px "Segoe UI", Arial';
+  const done = planets.filter((p) => p.scanned).length;
+  ctx.fillText(won
+    ? 'All nine worlds surveyed. The Lantern\u2019s light follows you home.'
+    : 'The tanks are dry and the Reach keeps ' + (planets.length - done) + ' of its secrets — this time.', W / 2, 298);
+  ctx.font = '700 22px "Segoe UI", Arial'; ctx.fillStyle = '#ffe9a8';
+  ctx.fillText('DATA RECOVERED  ' + ship.data + '   ·   WORLDS CHARTED  ' + done + ' / ' + planets.length +
+    '   ·   FUEL LEFT  ' + Math.round(ship.fuel), W / 2, 348);
+  ctx.fillStyle = '#9dffc4'; ctx.font = '700 17px "Segoe UI", Arial';
+  ctx.fillText('PRESS ENTER TO FLY AGAIN', W / 2, 402);
+}
+function draw() {
+  drawBG();
+  for (const p of planets) drawPlanet(p);
+  drawShip();
+  if (mode === 'play' || mode === 'won' || mode === 'lost') drawHUD();
+  if (mode === 'title') drawTitle();
+  if (mode === 'won') drawEnd(true);
+  if (mode === 'lost') drawEnd(false);
+}
+
+/* ---------- screenshot staging ---------- */
+function stageShot() {
+  if (!SHOT) return;
+  if (SHOT === 'title') { mode = 'title'; }
+  if (SHOT === 'map') {
+    mode = 'play';
+    ship.x = 505; ship.y = 285; ship.fuel = 78; ship.data = 25;
+    planets[0].scanned = true; planets[3].scanned = true;
+    log.unshift('Stardate 4419.9 — Tessel: Rings of braided ice around a sleeping giant. Ice harvesters of some older survey left carved markers on the largest shard.');
+    log.unshift('Stardate 4420.6 — Vesskar: A warm ocean under unbroken cloud. Something the size of a city moved beneath the swell — then thought better of it.');
+    ship.target = { x: 880, y: 420 };
+  }
+  if (SHOT === 'survey') {
+    mode = 'play';
+    ship.x = 680; ship.y = 345; ship.fuel = 64; ship.data = 41;
+    planets[0].scanned = true; planets[2].scanned = true; planets[3].scanned = true;
+    planets[5].scanT = 0.8;
+    log.unshift('Stardate 4421.3 — Kharum: Glass dunes, fused by an ancient impact. Buried in the glass: a fuel cache, sealed and still pressurised. Salvaged.');
+    scanHeld = planets[5];
+    msg = 'Surveying Bront Hollow…'; msgT = 99;
+  }
+  if (SHOT === 'end') {
+    mode = 'won';
+    for (const p of planets) p.scanned = true;
+    ship.data = 128; ship.fuel = 23; ship.x = 640; ship.y = 470;
+  }
+  draw();
+  window.__shotReady = true;
+}
+
+/* ---------- main loop ---------- */
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (!SHOT) { step(dt); draw(); }
+  requestAnimationFrame(frame);
+}
+if (SHOT) { stageShot(); }
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
